@@ -13,12 +13,14 @@
 from __future__ import annotations
 
 import os
+import threading
 from dataclasses import dataclass, field
 from typing import Optional
 
 import numpy as np
 
 from . import ml
+from .pool import CheckpointPool
 from .scheduler import PlanSegment, SolveResult
 
 
@@ -43,6 +45,9 @@ class Session:
     plan: SolveResult
     data_dir: str
     num_batches: int
+    # 传入共享池时，本会话检查点只写入池中，池外不另留权重副本；
+    # 为 None 时沿用旧的“每会话独立目录落盘”行为。
+    pool: Optional[CheckpointPool] = None
 
     clock: int = 0
     cursor: int = 0
@@ -54,13 +59,15 @@ class Session:
     reruns_executed: int = 0
     checkpoints_written: int = 0
     events: list[ExecutedEvent] = field(default_factory=list)
-    # checkpoint_no -> Checkpoint 对象。
+    # 非池模式：checkpoint_no -> ml.Checkpoint；池模式：checkpoint_no -> PoolEntry
     checkpoint_store: dict = field(default_factory=dict)
     finished: bool = False
 
     def __post_init__(self) -> None:
-        self.ckpt_dir = os.path.join(self.data_dir, self.session_id)
-        os.makedirs(self.ckpt_dir, exist_ok=True)
+        self._lock = threading.RLock()
+        if self.pool is None:
+            self.ckpt_dir = os.path.join(self.data_dir, self.session_id)
+            os.makedirs(self.ckpt_dir, exist_ok=True)
         self.reference_weights = ml.reference_uninterrupted(self.num_batches)
 
     # ------------------------------------------------------------------
@@ -69,6 +76,12 @@ class Session:
     def advance(self, seconds: int) -> dict:
         if seconds <= 0:
             raise ValueError("推进时长必须为正整数秒")
+        # 单会话内串行推进：并发存档/调额由池锁守护，本锁保证同一时段
+        # 不会被两个请求同时执行。
+        with self._lock:
+            return self._advance_locked(seconds)
+
+    def _advance_locked(self, seconds: int) -> dict:
         if self.finished:
             return {
                 "clock": self.clock,
@@ -124,18 +137,54 @@ class Session:
             return ExecutedEvent(seg)
 
         if seg.kind == "checkpoint":
-            self.checkpoints_written += 1
+            new_no = self.checkpoints_written + 1
+            if self.pool is not None:
+                # 池模式：先写池（可能挤出旧档）。写失败即抛异常，
+                # 本时段不计完成、会话状态不前进。池外不另留存档副本。
+                entry = self.pool.write(
+                    session_id=self.session_id,
+                    checkpoint_no=new_no,
+                    batches_trained=self.trained_cursor,
+                    weights=self.current_weights,
+                    written_at_clock=seg.end,
+                )
+                self.checkpoints_written = new_no
+                self.checkpoint_store[new_no] = entry
+                return ExecutedEvent(seg, checkpoint_path=entry.logical_path())
+
+            self.checkpoints_written = new_no
             ckpt = ml.save_checkpoint(
                 self.ckpt_dir,
-                checkpoint_id=self.checkpoints_written,
+                checkpoint_id=new_no,
                 batches_trained=self.trained_cursor,
                 weights=self.current_weights,
             )
-            self.checkpoint_store[self.checkpoints_written] = ckpt
+            self.checkpoint_store[new_no] = ckpt
             return ExecutedEvent(seg, checkpoint_path=ckpt.path)
 
         if seg.kind == "evaluation":
             assert seg.checkpoint_no in self.checkpoint_store
+            if self.pool is not None:
+                entry = self.checkpoint_store[seg.checkpoint_no]
+                # 凭会话号与档号从共享池取回原定档（必要时逐批补算）。
+                result = self.pool.retrieve(
+                    self.session_id, seg.checkpoint_no
+                )
+                assert result.batches_trained == entry.batches_trained
+                loaded_weights = result.weights
+                loaded_batches = result.batches_trained
+                inference = ml.run_inference(loaded_weights)
+                inference["used_checkpoint_no"] = seg.checkpoint_no
+                inference["used_checkpoint_batches"] = loaded_batches
+                inference["recompute_batches"] = result.recompute_batches
+                inference["recompute_basis"] = result.basis
+                # 评测与随后续训使用同一份原定档权重。
+                rolled_back = self.trained_cursor - loaded_batches
+                assert rolled_back >= 0
+                self.current_weights = loaded_weights.copy()
+                self.trained_cursor = loaded_batches
+                return ExecutedEvent(seg, inference=inference)
+
             ckpt = self.checkpoint_store[seg.checkpoint_no]
             # 用最近写完的检查点“实际推理”：从磁盘加载后再推理。
             loaded_weights, loaded_batches = ml.load_checkpoint(ckpt.path)
@@ -143,6 +192,9 @@ class Session:
             inference = ml.run_inference(loaded_weights)
             inference["used_checkpoint_no"] = seg.checkpoint_no
             inference["used_checkpoint_batches"] = ckpt.batches_trained
+            # 池外模式不涉及补算，固定为 0，保持响应字段一致。
+            inference["recompute_batches"] = 0
+            inference["recompute_basis"] = "stored"
             event = ExecutedEvent(seg, inference=inference)
             # 评测结束后从同一检查点续训：权重与进度回滚。
             rolled_back = self.trained_cursor - ckpt.batches_trained
@@ -164,6 +216,7 @@ class Session:
             "session_id": self.session_id,
             "clock": self.clock,
             "finished": self.finished,
+            "shared_pool": self.pool is not None,
             "trained_cursor": self.trained_cursor,
             "peak_batches_trained": self.peak_batches,
             "reruns_executed": self.reruns_executed,

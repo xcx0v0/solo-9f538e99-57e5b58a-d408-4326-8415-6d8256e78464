@@ -36,6 +36,10 @@ class PlanRequest(BaseModel):
     )
     max_checkpoints: int = Field(..., ge=0, description="检查点写入次数上限")
     max_rerun_batches: int = Field(..., ge=0, description="累计重跑批数上限")
+    use_shared_pool: bool = Field(
+        default=False,
+        description="是否把检查点写入跨会话共享检查点池（可被挤出后补算取回）",
+    )
 
     @field_validator("durations")
     @classmethod
@@ -60,4 +64,28 @@ class PlanRequest(BaseModel):
                 raise ValueError(
                     f"评测 {e.eval_id} 要求的最低存档批次数超过总批次数"
                 )
+        return self
+
+
+class PoolLimitsRequest(BaseModel):
+    """值班员调整共享池两项限额的请求；至少给一项。"""
+
+    max_weight_vectors: int | None = Field(
+        default=None,
+        ge=0,
+        description="池内最多保留几份权重向量（落盘份数）",
+    )
+    max_recompute_batches: int | None = Field(
+        default=None,
+        ge=0,
+        description="每次取档最多允许补算的批数",
+    )
+
+    @model_validator(mode="after")
+    def _at_least_one(self) -> "PoolLimitsRequest":
+        if (
+            self.max_weight_vectors is None
+            and self.max_recompute_batches is None
+        ):
+            raise ValueError("必须至少提供一项待调整限额")
         return self
